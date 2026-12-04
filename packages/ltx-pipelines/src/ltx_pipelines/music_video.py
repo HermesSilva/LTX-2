@@ -224,6 +224,7 @@ class MusicVideoPipeline(A2VidPipelineTwoStage):
     def __init__(self, *args: object, work_dir: Path, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
         self._work = work_dir
+        self.max_batch_size = 1  # guidance passes of a step run together, up to this many
         work_dir.mkdir(parents=True, exist_ok=True)
         # One transformer allocation for both stages: stage 2 rewrites only what the distilled LoRA touches.
         shared: dict[str, torch.Tensor] = {}
@@ -309,6 +310,7 @@ class MusicVideoPipeline(A2VidPipelineTwoStage):
                     audio_guider=MultiModalGuider(params=MultiModalGuiderParams()),
                 ),
                 freeze_audio=True,
+                max_batch_size=self.max_batch_size,
             )
         )
         run.stage = 1
@@ -480,6 +482,7 @@ def main() -> None:
         diffvae_optimization=args.diffvae_optimization,
         work_dir=output_dir / "work",
     )
+    pipeline.max_batch_size = args.max_batch_size
     missing = pipeline.run(
         plan,
         output_dir,
