@@ -28,9 +28,17 @@ Plan::
         {"name": "c01", "start": 0.0, "end": 7.1, "audio": "inst", "image": "images/01.png",
          "prompt": "...", "negative": "act"},
         {"name": "c02", "start": 7.1, "end": 12.0, "audio": "inst", "continue": "c01",
+         "prompt": "...", "negative": "act"},
+        {"name": "c03", "start": 12.0, "end": 16.0, "audio": "inst", "image": "images/03.png",
+         "keys": [{"image": "images/03_end.png", "at": "end", "strength": 1.0}],
          "prompt": "...", "negative": "act"}
       ]
     }
+
+``keys`` (optional): stills the shot is guided towards -- guide keyframes, not replaced frames.
+``at`` is seconds from the shot's start, or ``"end"`` (default) for the last generated frame
+(``pad`` included: give the plan ``"pad": 0`` when the shot must end on the key); ``strength``
+defaults to 1.0.
 
 Paths are relative to the plan file. Every top-level number is optional (command line, then the
 model's defaults). ``pad``: seconds generated beyond the slot, trimmed in the edit (lengths snap to
@@ -92,10 +100,20 @@ class Shot:
     image: str | None  # the still it starts from, or None when it goes on from another shot
     continue_from: str | None  # name of the shot it goes on from
     seed: int
+    keys: tuple["Key", ...] = ()  # stills that guide later frames (the last one, or any second of the slot)
 
     @property
     def slot(self) -> float:
         return self.end - self.start
+
+
+@dataclass(frozen=True)
+class Key:
+    """A still the shot should pass through: a guide keyframe, not a replaced frame."""
+
+    image: str
+    at: float | None  # seconds from the shot's start; None = the last generated frame
+    strength: float
 
 
 @dataclass(frozen=True)
@@ -136,6 +154,16 @@ def load_plan(path: str | Path, args: argparse.Namespace) -> Plan:
             raise ValueError(f"plan: shot {name!r} goes on from {goes_on!r}, which is not an earlier shot")
         stem = item["audio"]
         negative = item.get("negative", args.negative_prompt)
+        keys = []
+        for key in item.get("keys", []):
+            at = key.get("at", "end")
+            keys.append(
+                Key(
+                    image=str((root / key["image"]).resolve()),
+                    at=None if at == "end" else float(at),
+                    strength=float(key.get("strength", 1.0)),
+                )
+            )
         shots.append(
             Shot(
                 name=name,
@@ -147,10 +175,11 @@ def load_plan(path: str | Path, args: argparse.Namespace) -> Plan:
                 image=None if image is None else str((root / image).resolve()),
                 continue_from=goes_on,
                 seed=int(item.get("seed", seed)),
+                keys=tuple(keys),
             )
         )
     for shot in shots:
-        for file in (shot.audio_path, shot.image):
+        for file in (shot.audio_path, shot.image, *(key.image for key in shot.keys)):
             if file is not None and not Path(file).is_file():
                 raise FileNotFoundError(f"plan: shot {shot.name!r}: {file} does not exist")
     return Plan(
@@ -276,6 +305,19 @@ class MusicVideoPipeline(A2VidPipelineTwoStage):
             enhance_prompt=False,
             enhance_static_cache=False,
         )
+        if shot.keys:
+            # the frame count is known only now (it follows the audio): place the guides on it
+            last = ctx.num_frames - 1
+            guides = [
+                ImageConditioningInput.guide(
+                    key.image, last if key.at is None else min(last, max(1, round(key.at * plan.fps))), key.strength
+                )
+                for key in shot.keys
+            ]
+            ctx = replace(ctx, images=[*ctx.images, *self.image_conditioner.load_conditionings(guides, None)])
+            logger.info(
+                "shot %s: %d frames, guides at %s", shot.name, ctx.num_frames, [g.binding.frame_idx for g in guides]
+            )
         target = VideoPixelShape(
             batch=1, frames=ctx.num_frames, height=ctx.stage_1_height, width=ctx.stage_1_width, fps=plan.fps
         )
